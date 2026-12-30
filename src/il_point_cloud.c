@@ -256,22 +256,165 @@ typedef struct StoredPoint {
     uint32_t index;
 } StoredPoint;
 
+typedef struct KDNode {
+    uint32_t point_idx;
+    int32_t  left;
+    int32_t  right;
+    uint8_t  axis;
+    float    split;
+} KDNode;
+
 typedef struct CloudImpl {
     ILPointCloud           base;
     ILPointCloudHeaderView header_view;
     ParsedHeader           hdr;
     StoredPoint           *points;
     float                 *values; /* num_points * value_count */
+    KDNode                *kd_nodes;
+    uint32_t               kd_count;
+    int32_t                kd_root;
     bool                   valid;
 } CloudImpl;
 
 static void cloud_free_data(CloudImpl *c) {
     free(c->points);
     free(c->values);
+    free(c->kd_nodes);
     c->points = NULL;
     c->values = NULL;
+    c->kd_nodes = NULL;
+    c->kd_count = 0u;
+    c->kd_root = -1;
     c->valid = false;
     c->header_view.point_type = 0u;
+}
+
+/* --- Balanced 3D KD-Tree construction & queries --- */
+
+static void kd_swap_u32(uint32_t *a, uint32_t *b) {
+    uint32_t t = *a;
+    *a = *b;
+    *b = t;
+}
+
+/* Iterative quickselect (nth_element) partitioning order[lo..hi) around target index mid. */
+static void kd_nth_element(
+    const StoredPoint *pts,
+    uint32_t          *order,
+    uint32_t           lo,
+    uint32_t           mid,
+    uint32_t           hi,
+    uint8_t            axis)
+{
+    while (hi - lo > 1u) {
+        uint32_t m = lo + ((hi - lo) >> 1);
+        uint32_t last = hi - 1u;
+        /* Median-of-three pivot selection */
+        float va = pts[order[lo]].pos[axis];
+        float vb = pts[order[m]].pos[axis];
+        float vc = pts[order[last]].pos[axis];
+        uint32_t pivot_pos = m;
+        if (va < vb) {
+            if (vb < vc) pivot_pos = m;
+            else if (va < vc) pivot_pos = last;
+            else pivot_pos = lo;
+        } else {
+            if (va < vc) pivot_pos = lo;
+            else if (vb < vc) pivot_pos = last;
+            else pivot_pos = m;
+        }
+        float pivot_val = pts[order[pivot_pos]].pos[axis];
+        kd_swap_u32(&order[pivot_pos], &order[last]);
+
+        /* Three-way partition (< pivot, == pivot, > pivot) handles duplicate coordinates cleanly. */
+        uint32_t lt = lo;
+        uint32_t i  = lo;
+        uint32_t gt = last;
+        while (i <= gt) {
+            float v = pts[order[i]].pos[axis];
+            if (v < pivot_val) {
+                kd_swap_u32(&order[lt], &order[i]);
+                ++lt;
+                ++i;
+            } else if (v > pivot_val) {
+                kd_swap_u32(&order[i], &order[gt]);
+                if (gt == 0u) break;
+                --gt;
+            } else {
+                ++i;
+            }
+        }
+
+        if (mid < lt) {
+            hi = lt;
+        } else if (mid > gt) {
+            lo = gt + 1u;
+        } else {
+            return;
+        }
+    }
+}
+
+static int32_t kd_build_rec(
+    CloudImpl *c,
+    uint32_t  *order,
+    uint32_t   lo,
+    uint32_t   hi)
+{
+    if (lo >= hi) return -1;
+
+    /* Choose split axis with largest bounding-box extent. */
+    float bmin[3], bmax[3];
+    const float *p0 = c->points[order[lo]].pos;
+    for (int a = 0; a < 3; ++a) {
+        bmin[a] = p0[a];
+        bmax[a] = p0[a];
+    }
+    for (uint32_t i = lo + 1u; i < hi; ++i) {
+        const float *p = c->points[order[i]].pos;
+        for (int a = 0; a < 3; ++a) {
+            if (p[a] < bmin[a]) bmin[a] = p[a];
+            if (p[a] > bmax[a]) bmax[a] = p[a];
+        }
+    }
+    uint8_t axis = 0u;
+    float ext0 = bmax[0] - bmin[0];
+    float ext1 = bmax[1] - bmin[1];
+    float ext2 = bmax[2] - bmin[2];
+    if (ext1 > ext0 && ext1 >= ext2) axis = 1u;
+    else if (ext2 > ext0 && ext2 > ext1) axis = 2u;
+
+    uint32_t mid = lo + ((hi - lo) >> 1);
+    kd_nth_element(c->points, order, lo, mid, hi, axis);
+
+    int32_t node_id = (int32_t)(c->kd_count++);
+    uint32_t pt_idx = order[mid];
+    c->kd_nodes[node_id].point_idx = pt_idx;
+    c->kd_nodes[node_id].axis      = axis;
+    c->kd_nodes[node_id].split     = c->points[pt_idx].pos[axis];
+    c->kd_nodes[node_id].left      = kd_build_rec(c, order, lo, mid);
+    c->kd_nodes[node_id].right     = kd_build_rec(c, order, mid + 1u, hi);
+    return node_id;
+}
+
+static void cloud_build_kdtree(CloudImpl *c) {
+    c->kd_nodes = NULL;
+    c->kd_count = 0u;
+    c->kd_root  = -1;
+    uint32_t n = c->hdr.num_points;
+    if (n == 0u) return;
+
+    c->kd_nodes = (KDNode *)malloc((size_t)n * sizeof(KDNode));
+    uint32_t *order = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    if (!c->kd_nodes || !order) {
+        free(c->kd_nodes);
+        free(order);
+        c->kd_nodes = NULL;
+        return;
+    }
+    for (uint32_t i = 0u; i < n; ++i) order[i] = i;
+    c->kd_root = kd_build_rec(c, order, 0u, n);
+    free(order);
 }
 
 IL_THISCALL_1_IMPL(void, cloud_deleting_dtor, ILPointCloud, int, flags) {
@@ -363,6 +506,7 @@ ILPointCloud *IL_CDECL il_create_point_cloud_cpp(const char *filename) {
     }
 
     fclose(fp);
+    cloud_build_kdtree(c);
     c->header_view.point_type  = c->hdr.point_type;
     c->header_view.num_points  = c->hdr.num_points;
     c->header_view.point_size  = c->hdr.point_size;
@@ -394,6 +538,45 @@ int IL_CDECL ILGetPointValueSize(ILPointCloud *cloud) {
     return (int)c->hdr.value_count;
 }
 
+typedef struct NearestQuery {
+    const CloudImpl *cloud;
+    const float     *pos;
+    const float     *nrm;
+    float            max_normal_dev;
+    float            best_d2;
+    uint32_t         best_idx;
+    bool             found;
+} NearestQuery;
+
+static void kd_nearest_rec(NearestQuery *q, int32_t node_id) {
+    if (node_id < 0) return;
+    const KDNode *node = &q->cloud->kd_nodes[node_id];
+    const StoredPoint *p = &q->cloud->points[node->point_idx];
+
+    float dx = p->pos[0] - q->pos[0];
+    float dy = p->pos[1] - q->pos[1];
+    float dz = p->pos[2] - q->pos[2];
+    float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 <= q->best_d2) {
+        if (!q->nrm || normal_within_threshold(p->nrm, q->nrm, q->max_normal_dev)) {
+            if (!q->found || d2 < q->best_d2 || (d2 == q->best_d2 && node->point_idx < q->best_idx)) {
+                q->best_d2  = d2;
+                q->best_idx = node->point_idx;
+                q->found    = true;
+            }
+        }
+    }
+
+    float diff = q->pos[node->axis] - node->split;
+    int32_t first  = (diff <= 0.0f) ? node->left  : node->right;
+    int32_t second = (diff <= 0.0f) ? node->right : node->left;
+
+    kd_nearest_rec(q, first);
+    if (diff * diff <= q->best_d2) {
+        kd_nearest_rec(q, second);
+    }
+}
+
 uint8_t IL_CDECL ILGetNearestPointValue(
     ILPointCloud *cloud,
     const float  *position,
@@ -407,6 +590,25 @@ uint8_t IL_CDECL ILGetNearestPointValue(
     if (c->hdr.num_points == 0u || c->hdr.value_count == 0u) return 0u;
 
     float max_d2 = (max_dist > 0.0f) ? (max_dist * max_dist) : 1e30f;
+
+    if (c->kd_nodes && c->kd_root >= 0) {
+        NearestQuery q;
+        q.cloud          = c;
+        q.pos            = position;
+        q.nrm            = normal;
+        q.max_normal_dev = max_normal_dev;
+        q.best_d2        = max_d2;
+        q.best_idx       = 0u;
+        q.found          = false;
+        kd_nearest_rec(&q, c->kd_root);
+        if (!q.found) return 0u;
+        memcpy(out_values,
+               c->values + (size_t)q.best_idx * (size_t)c->hdr.value_count,
+               (size_t)c->hdr.value_count * sizeof(float));
+        return 1u;
+    }
+
+    /* Fallback linear scan if KD-tree allocation failed. */
     float best_d2 = max_d2;
     bool  found = false;
     uint32_t best_idx = 0u;
@@ -431,6 +633,49 @@ uint8_t IL_CDECL ILGetNearestPointValue(
     return 1u;
 }
 
+typedef struct FilteredQuery {
+    const CloudImpl *cloud;
+    const float     *pos;
+    const float     *nrm;
+    float            r2;
+    float            max_normal_dev;
+    float            inv_2s2;
+    uint32_t         vc;
+    double          *accum;
+    double           w_sum;
+} FilteredQuery;
+
+static void kd_filtered_rec(FilteredQuery *q, int32_t node_id) {
+    if (node_id < 0) return;
+    const KDNode *node = &q->cloud->kd_nodes[node_id];
+    const StoredPoint *p = &q->cloud->points[node->point_idx];
+
+    float dx = p->pos[0] - q->pos[0];
+    float dy = p->pos[1] - q->pos[1];
+    float dz = p->pos[2] - q->pos[2];
+    float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 <= q->r2) {
+        if (!q->nrm || normal_within_threshold(p->nrm, q->nrm, q->max_normal_dev)) {
+            double w = (q->inv_2s2 > 0.0f) ? exp(-(double)d2 * (double)q->inv_2s2) : 1.0;
+            if (w < 1e-12) w = 1e-12;
+            const float *src = q->cloud->values + (size_t)node->point_idx * (size_t)q->vc;
+            for (uint32_t k = 0; k < q->vc; ++k) {
+                q->accum[k] += (double)src[k] * w;
+            }
+            q->w_sum += w;
+        }
+    }
+
+    float diff = q->pos[node->axis] - node->split;
+    if (diff <= 0.0f) {
+        kd_filtered_rec(q, node->left);
+        if (diff * diff <= q->r2) kd_filtered_rec(q, node->right);
+    } else {
+        kd_filtered_rec(q, node->right);
+        if (diff * diff <= q->r2) kd_filtered_rec(q, node->left);
+    }
+}
+
 uint8_t IL_CDECL ILGetFilteredPointValue(
     ILPointCloud *cloud,
     const float  *position,
@@ -450,32 +695,54 @@ uint8_t IL_CDECL ILGetFilteredPointValue(
     float sigma = (filter_param > 0.0f) ? filter_param : (r * 0.5f);
     float inv_2s2 = (sigma > 1e-6f) ? (1.0f / (2.0f * sigma * sigma)) : 0.0f;
 
-    for (uint32_t k = 0; k < vc; ++k) out_values[k] = 0.0f;
+    double stack_accum[64];
+    double *accum = (vc <= 64u) ? stack_accum : (double *)malloc((size_t)vc * sizeof(double));
+    if (!accum) return 0u;
+    for (uint32_t k = 0; k < vc; ++k) accum[k] = 0.0;
 
     double w_sum = 0.0;
-    for (uint32_t i = 0; i < c->hdr.num_points; ++i) {
-        const StoredPoint *p = &c->points[i];
-        float dx = p->pos[0] - position[0];
-        float dy = p->pos[1] - position[1];
-        float dz = p->pos[2] - position[2];
-        float d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 > r2) continue;
-        if (normal && !normal_within_threshold(p->nrm, normal, max_normal_dev)) continue;
+    if (c->kd_nodes && c->kd_root >= 0) {
+        FilteredQuery q;
+        q.cloud          = c;
+        q.pos            = position;
+        q.nrm            = normal;
+        q.r2             = r2;
+        q.max_normal_dev = max_normal_dev;
+        q.inv_2s2        = inv_2s2;
+        q.vc             = vc;
+        q.accum          = accum;
+        q.w_sum          = 0.0;
+        kd_filtered_rec(&q, c->kd_root);
+        w_sum = q.w_sum;
+    } else {
+        for (uint32_t i = 0; i < c->hdr.num_points; ++i) {
+            const StoredPoint *p = &c->points[i];
+            float dx = p->pos[0] - position[0];
+            float dy = p->pos[1] - position[1];
+            float dz = p->pos[2] - position[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > r2) continue;
+            if (normal && !normal_within_threshold(p->nrm, normal, max_normal_dev)) continue;
 
-        double w = (inv_2s2 > 0.0f) ? exp(-(double)d2 * (double)inv_2s2) : 1.0;
-        if (w < 1e-12) w = 1e-12;
-        const float *src = c->values + (size_t)i * (size_t)vc;
-        for (uint32_t k = 0; k < vc; ++k) {
-            out_values[k] += (float)((double)src[k] * w);
+            double w = (inv_2s2 > 0.0f) ? exp(-(double)d2 * (double)inv_2s2) : 1.0;
+            if (w < 1e-12) w = 1e-12;
+            const float *src = c->values + (size_t)i * (size_t)vc;
+            for (uint32_t k = 0; k < vc; ++k) {
+                accum[k] += (double)src[k] * w;
+            }
+            w_sum += w;
         }
-        w_sum += w;
     }
 
-    if (w_sum <= 0.0) return 0u;
-    float inv_w = (float)(1.0 / w_sum);
-    for (uint32_t k = 0; k < vc; ++k) {
-        out_values[k] *= inv_w;
+    if (w_sum <= 0.0) {
+        if (accum != stack_accum) free(accum);
+        return 0u;
     }
+    double inv_w = 1.0 / w_sum;
+    for (uint32_t k = 0; k < vc; ++k) {
+        out_values[k] = (float)(accum[k] * inv_w);
+    }
+    if (accum != stack_accum) free(accum);
     return 1u;
 }
 
